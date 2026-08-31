@@ -1,5 +1,6 @@
 __pycache__/
 *.pyc
 *.log
+leads.json
+jobflow.json
 invoices/
-client_jobflow.json
