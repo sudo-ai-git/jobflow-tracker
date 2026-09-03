@@ -46,10 +46,30 @@ def _tf():
 DB = os.environ.get("JOBFLOW_DB", os.path.join(_HERE, "client_jobflow.json"))
 
 
+def _jid(job_id):
+    # Accept the "#N" display form jobflow_list prints, bare ints, and
+    # surrounding whitespace — int("#1") raises ValueError, which was the
+    # live failure. Fail loudly on genuinely non-numeric input.
+    s = str(job_id).strip().lstrip("#").strip()
+    return int(s)
+
+
 class JobflowEngine:
     def jobflow_add(self, jobflow_client, service, rate, deliverable="", hours=None):
         m = _tf()
         data = m._load(DB)
+        # IDEMPOTENT-ADD (root-cause fix 2026-09-03): PoC producers call
+        # jobflow_add on EVERY run, which created 44 identical scans + 32
+        # identical composition jobs in one day. Reuse an already-open job
+        # with the same (client, service, deliverable) instead of opening a
+        # duplicate. Finished jobs (done and beyond) are NOT reused — a new
+        # run after completion is genuinely new work.
+        for j in data["jobs"]:
+            if (j["client"] == jobflow_client and j["service"] == service
+                    and (j["deliverable"] or "") == (deliverable or "")
+                    and j["state"] in ("incoming", "accepted", "in_progress")):
+                return (f"reused job #{j['id']}: {j['client']}/{j['service']} "
+                        f"${j['amount']:.2f} [{j['state']}]")
         data, job = m.add_job(data, jobflow_client, service, float(rate), deliverable,
                               hours=float(hours) if hours else None)
         m._save(data, DB)
@@ -58,14 +78,14 @@ class JobflowEngine:
     def jobflow_advance(self, job_id, new_state=None):
         m = _tf()
         data = m._load(DB)
-        data, job = m.advance(data, int(job_id), new_state)
+        data, job = m.advance(data, _jid(job_id), new_state)
         m._save(data, DB)
         return f"job #{job['id']} -> {job['state']}"
 
     def jobflow_invoice(self, job_id):
         m = _tf()
         data = m._load(DB)
-        data, job = m.invoice(data, int(job_id))
+        data, job = m.invoice(data, _jid(job_id))
         path = m.make_invoice_csv(data, job, os.path.join(_HERE, "invoices"))
         m._save(data, DB)
         return f"invoiced job #{job['id']}: {job['invoice_no']} -> {path}"
@@ -94,7 +114,7 @@ class JobflowEngine:
     def jobflow_status(self, job_id):
         m = _tf()
         data = m._load(DB)
-        job = next((j for j in data["jobs"] if j["id"] == int(job_id)), None)
+        job = next((j for j in data["jobs"] if j["id"] == _jid(job_id)), None)
         if job is None:
             return f"no job {job_id}"
         return "\n".join(f"{k}: {v}" for k, v in job.items())
